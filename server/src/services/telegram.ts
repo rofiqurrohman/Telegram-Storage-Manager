@@ -1,0 +1,307 @@
+import { TelegramClient, Api } from 'telegram';
+import { StringSession } from 'telegram/sessions/index.js';
+import { CustomFile } from 'telegram/client/uploads.js';
+import type { TelegramUser, ChannelInfo, FileInfo } from '../types.js';
+import * as fs from 'fs';
+import * as path from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SESSION_FILE = path.join(__dirname, '../../session.json');
+
+export class TelegramService {
+  private client: TelegramClient | null = null;
+  private apiId: number;
+  private apiHash: string;
+  private session: StringSession;
+  private phoneCodeHash: string = '';
+
+  constructor() {
+    this.apiId = parseInt(process.env.API_ID || '0');
+    this.apiHash = process.env.API_HASH || '';
+
+    if (!this.apiId || !this.apiHash) {
+      throw new Error('API_ID and API_HASH must be set in .env file');
+    }
+
+    // Try to load saved session
+    const savedSession = this.loadSessionFromFile();
+    this.session = new StringSession(savedSession);
+  }
+
+  private loadSessionFromFile(): string {
+    try {
+      if (fs.existsSync(SESSION_FILE)) {
+        const data = JSON.parse(fs.readFileSync(SESSION_FILE, 'utf-8'));
+        return data.session || '';
+      }
+    } catch (e) {
+      console.error('Failed to load session:', e);
+    }
+    return '';
+  }
+
+  private saveSessionToFile(sessionString: string): void {
+    try {
+      fs.writeFileSync(SESSION_FILE, JSON.stringify({ session: sessionString }, null, 2));
+    } catch (e) {
+      console.error('Failed to save session:', e);
+    }
+  }
+
+  private async getClient(): Promise<TelegramClient> {
+    if (!this.client) {
+      this.client = new TelegramClient(this.session, this.apiId, this.apiHash, {
+        connectionRetries: 5,
+      });
+    }
+    if (!this.client.connected) {
+      await this.client.connect();
+    }
+    return this.client;
+  }
+
+  async sendCode(phone: string): Promise<string> {
+    const client = await this.getClient();
+    const result = await client.invoke(
+      new Api.auth.SendCode({
+        phoneNumber: phone,
+        apiId: this.apiId,
+        apiHash: this.apiHash,
+        settings: new Api.CodeSettings({}),
+      }),
+    );
+    this.phoneCodeHash = result.phoneCodeHash;
+    return result.phoneCodeHash;
+  }
+
+  async signIn(
+    phone: string,
+    code: string,
+    phoneCodeHash: string,
+  ): Promise<{ user: TelegramUser; session: string; requires2FA?: boolean }> {
+    const client = await this.getClient();
+
+    try {
+      const result = await client.invoke(
+        new Api.auth.SignIn({
+          phoneNumber: phone,
+          phoneCodeHash: phoneCodeHash,
+          phoneCode: code,
+        }),
+      );
+
+      const user = (result as Api.auth.Authorization).user as Api.User;
+      const sessionString = client.session.save() as unknown as string;
+      this.saveSessionToFile(sessionString);
+
+      return {
+        user: this.mapUser(user),
+        session: sessionString,
+      };
+    } catch (error: any) {
+      if (error.errorMessage === 'SESSION_PASSWORD_NEEDED') {
+        return {
+          user: {} as TelegramUser,
+          session: '',
+          requires2FA: true,
+        };
+      }
+      throw error;
+    }
+  }
+
+  async signIn2FA(password: string): Promise<{ user: TelegramUser; session: string }> {
+    const client = await this.getClient();
+
+    const passwordInfo = await client.invoke(new Api.account.GetPassword());
+    const result = await client.invoke(
+      new Api.auth.CheckPassword({
+        password: await client.computePasswordSRP(passwordInfo, password),
+      }),
+    );
+
+    const user = (result as Api.auth.Authorization).user as Api.User;
+    const sessionString = client.session.save() as unknown as string;
+    this.saveSessionToFile(sessionString);
+
+    return {
+      user: this.mapUser(user),
+      session: sessionString,
+    };
+  }
+
+  async checkAuth(): Promise<{ authenticated: boolean; user?: TelegramUser }> {
+    try {
+      const client = await this.getClient();
+      const me = (await client.getMe()) as Api.User;
+      if (me) {
+        return { authenticated: true, user: this.mapUser(me) };
+      }
+    } catch (e) {
+      // not authenticated
+    }
+    return { authenticated: false };
+  }
+
+  async logout(): Promise<void> {
+    try {
+      const client = await this.getClient();
+      await client.invoke(new Api.auth.LogOut());
+    } catch (e) {
+      // ignore
+    }
+    this.session = new StringSession('');
+    this.client = null;
+    // Delete session file
+    try {
+      if (fs.existsSync(SESSION_FILE)) {
+        fs.unlinkSync(SESSION_FILE);
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  async getChannels(): Promise<ChannelInfo[]> {
+    const client = await this.getClient();
+    const dialogs = await client.getDialogs({ limit: 1000 });
+    const channels: ChannelInfo[] = [];
+
+    for (const dialog of dialogs) {
+      const entity = dialog.entity;
+      if (entity instanceof Api.Channel) {
+        channels.push({
+          id: entity.id.toString(),
+          title: entity.title,
+          username: entity.username || undefined,
+          participantsCount: entity.participantsCount || undefined,
+          isChannel: !entity.megagroup,
+          isGroup: false,
+          isMegagroup: entity.megagroup || false,
+        });
+      } else if (entity instanceof Api.Chat) {
+        channels.push({
+          id: entity.id.toString(),
+          title: entity.title,
+          participantsCount: entity.participantsCount || undefined,
+          isChannel: false,
+          isGroup: true,
+          isMegagroup: false,
+        });
+      }
+    }
+
+    return channels;
+  }
+
+  async getFiles(channelId: string, limit = 50): Promise<FileInfo[]> {
+    const client = await this.getClient();
+    const entity = await client.getEntity(channelId);
+    const messages = await client.getMessages(entity, {
+      limit,
+      filter: new Api.InputMessagesFilterDocument(),
+    });
+
+    const files: FileInfo[] = [];
+    for (const msg of messages) {
+      if (msg.media) {
+        let fileName = 'unknown';
+        let fileSize = 0;
+        let mimeType = 'application/octet-stream';
+
+        if (msg.media instanceof Api.MessageMediaDocument && msg.media.document instanceof Api.Document) {
+          const doc = msg.media.document;
+          fileSize = Number(doc.size);
+          mimeType = doc.mimeType;
+
+          for (const attr of doc.attributes) {
+            if (attr instanceof Api.DocumentAttributeFilename) {
+              fileName = attr.fileName;
+            }
+          }
+        }
+
+        files.push({
+          messageId: msg.id,
+          fileName,
+          fileSize,
+          mimeType,
+          date: msg.date,
+          caption: msg.message || undefined,
+        });
+      }
+    }
+
+    return files;
+  }
+
+  async uploadFile(channelId: string, buffer: Buffer, fileName: string, mimeType: string): Promise<FileInfo> {
+    const client = await this.getClient();
+    const entity = await client.getEntity(channelId);
+
+    // Use GramJS's CustomFile to wrap the buffer for upload
+    const file = new CustomFile(fileName, buffer.length, '', buffer);
+
+    // sendFile is the high-level API that handles upload + send in one step
+    const result = await client.sendFile(entity, {
+      file,
+      forceDocument: true,
+      caption: `📁 ${fileName}`,
+    });
+
+    const msg = result as Api.Message;
+
+    return {
+      messageId: msg.id,
+      fileName,
+      fileSize: buffer.length,
+      mimeType: mimeType || 'application/octet-stream',
+      date: msg.date || Math.floor(Date.now() / 1000),
+      caption: `📁 ${fileName}`,
+    };
+  }
+
+  async downloadFile(
+    channelId: string,
+    messageId: number,
+  ): Promise<{ buffer: Buffer; fileName: string; mimeType: string }> {
+    const client = await this.getClient();
+    const entity = await client.getEntity(channelId);
+    const messages = await client.getMessages(entity, {
+      ids: [messageId],
+    });
+
+    if (!messages.length || !messages[0].media) {
+      throw new Error('Message not found or has no media');
+    }
+
+    const msg = messages[0];
+    let fileName = 'download';
+    let mimeType = 'application/octet-stream';
+
+    if (msg.media instanceof Api.MessageMediaDocument && msg.media.document instanceof Api.Document) {
+      const doc = msg.media.document;
+      mimeType = doc.mimeType;
+      for (const attr of doc.attributes) {
+        if (attr instanceof Api.DocumentAttributeFilename) {
+          fileName = attr.fileName;
+        }
+      }
+    }
+
+    const buffer = (await client.downloadMedia(msg, {})) as Buffer;
+
+    return { buffer, fileName, mimeType };
+  }
+
+  private mapUser(user: Api.User): TelegramUser {
+    return {
+      id: user.id.toString(),
+      firstName: user.firstName || '',
+      lastName: user.lastName || undefined,
+      username: user.username || undefined,
+      phone: user.phone || '',
+    };
+  }
+}
