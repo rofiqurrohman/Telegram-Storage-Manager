@@ -73,3 +73,12 @@ async function handleLogout() {
   router.push('/login');
 }
 </script>
+
+<style scoped>
+@media (max-width: 480px) {
+  header {
+    padding-left: 1rem;
+    padding-right: 1rem;
+  }
+}
+</style>

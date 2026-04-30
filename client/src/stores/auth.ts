@@ -17,17 +17,32 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<TelegramUser | null>(null)
   const checked = ref(false)
   const loading = ref(false)
+  const setupRequired = ref(false)
 
   async function checkStatus() {
     try {
-      const data = await api.get<{ authenticated: boolean; user?: TelegramUser }>('/api/auth/status')
+      const data = await api.get<{ authenticated: boolean; user?: TelegramUser; setupRequired?: boolean }>(
+        '/api/auth/status'
+      )
       authenticated.value = data.authenticated
       user.value = data.user || null
+      setupRequired.value = data.setupRequired ?? false
     } catch {
       authenticated.value = false
       user.value = null
+      setupRequired.value = true
     } finally {
       checked.value = true
+    }
+  }
+
+  async function setupCredentials(apiId: number, apiHash: string): Promise<void> {
+    loading.value = true
+    try {
+      await api.post<{ success: boolean }>('/api/auth/setup', { apiId, apiHash })
+      setupRequired.value = false
+    } finally {
+      loading.value = false
     }
   }
 
@@ -81,6 +96,7 @@ export const useAuthStore = defineStore('auth', () => {
     }
     authenticated.value = false
     user.value = null
+    // After logout, we still have api creds, so setupRequired stays false
   }
 
   return {
@@ -88,7 +104,9 @@ export const useAuthStore = defineStore('auth', () => {
     user,
     checked,
     loading,
+    setupRequired,
     checkStatus,
+    setupCredentials,
     sendCode,
     verifyCode,
     verifyPassword,

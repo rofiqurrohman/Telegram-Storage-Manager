@@ -4,19 +4,37 @@ import type { TelegramService } from "../services/telegram.js";
 export function createAuthRoutes(telegramService: TelegramService) {
   const auth = new Hono();
 
-  // Check authentication status
+  // Check authentication status (also returns setupRequired if creds not set)
   auth.get("/status", async (c) => {
     try {
       const result = await telegramService.checkAuth();
       return c.json(result);
     } catch (error: any) {
-      return c.json({ authenticated: false }, 200);
+      return c.json({ authenticated: false, setupRequired: !telegramService.isInitialized() }, 200);
+    }
+  });
+
+  // Setup API credentials (step 0 - before phone login)
+  auth.post("/setup", async (c) => {
+    try {
+      const { apiId, apiHash } = await c.req.json<{ apiId: number; apiHash: string }>();
+      if (!apiId || !apiHash) {
+        return c.json({ error: "apiId and apiHash are required" }, 400);
+      }
+      await telegramService.setup(Number(apiId), apiHash.trim());
+      return c.json({ success: true });
+    } catch (error: any) {
+      console.error("Setup error:", error);
+      return c.json({ error: error.message }, 400);
     }
   });
 
   // Send verification code
   auth.post("/send-code", async (c) => {
     try {
+      if (!telegramService.isInitialized()) {
+        return c.json({ error: "API credentials not configured" }, 400);
+      }
       const { phone } = await c.req.json<{ phone: string }>();
       if (!phone) {
         return c.json({ error: "Phone number is required" }, 400);
