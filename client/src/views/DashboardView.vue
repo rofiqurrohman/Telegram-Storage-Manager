@@ -155,18 +155,18 @@ fetchChannels();
 
 <style lang="scss" scoped>
 .dashboard-view {
-  // background: red;
   .container-main {
     display: flex;
-    height: calc(100vh - 64px); // Assuming header is 64px
+    height: calc(100dvh - 64px);
     overflow: hidden;
 
     .container-sidebar {
-      overflow: hidden;
-      width: 100%;
-      max-width: 300px;
+      overflow-y: auto;
+      width: 280px;
       min-width: 260px;
+      flex-shrink: 0;
       backdrop-filter: blur(10px);
+      border-right: 1px solid rgba(255, 255, 255, 0.06);
     }
 
     .container-content {
@@ -175,7 +175,46 @@ fetchChannels();
       display: flex;
       flex-direction: column;
       gap: 1.5rem;
-      overflow: auto;
+      overflow-y: auto;
+      min-width: 0; // prevent flex overflow
+    }
+  }
+}
+
+/* ─── Mobile responsive ────────────────────────────────── */
+@media (max-width: 768px) {
+  .dashboard-view {
+    .container-main {
+      flex-direction: column;
+      height: auto;
+      min-height: calc(100dvh - 64px);
+      overflow: visible;
+
+      .container-sidebar {
+        width: 100%;
+        min-width: unset;
+        max-height: 220px;
+        overflow-y: auto;
+        border-right: none;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      }
+
+      .container-content {
+        padding: 1rem;
+        overflow-y: visible;
+        flex: unset;
+      }
+    }
+  }
+}
+
+@media (max-width: 480px) {
+  .dashboard-view {
+    .container-main {
+      .container-content {
+        padding: 0.75rem;
+        gap: 0.875rem;
+      }
     }
   }
 }

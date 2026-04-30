@@ -9,47 +9,81 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SESSION_FILE = path.join(__dirname, '../../session.json');
 
+interface SessionData {
+  session?: string;
+  apiId?: number;
+  apiHash?: string;
+}
+
 export class TelegramService {
   private client: TelegramClient | null = null;
-  private apiId: number;
-  private apiHash: string;
+  private apiId: number = 0;
+  private apiHash: string = '';
   private session: StringSession;
   private phoneCodeHash: string = '';
+  private initialized: boolean = false;
 
   constructor() {
-    this.apiId = parseInt(process.env.API_ID || '0');
-    this.apiHash = process.env.API_HASH || '';
+    // Load persisted session data (api creds + session string)
+    const saved = this.loadSessionData();
 
-    if (!this.apiId || !this.apiHash) {
-      throw new Error('API_ID and API_HASH must be set in .env file');
+    // Prefer saved credentials, fallback to env vars
+    this.apiId = saved.apiId || parseInt(process.env.API_ID || '0');
+    this.apiHash = saved.apiHash || process.env.API_HASH || '';
+
+    this.session = new StringSession(saved.session || '');
+
+    if (this.apiId && this.apiHash) {
+      this.initialized = true;
     }
-
-    // Try to load saved session
-    const savedSession = this.loadSessionFromFile();
-    this.session = new StringSession(savedSession);
   }
 
-  private loadSessionFromFile(): string {
+  /** Setup API credentials (called from /api/auth/setup) */
+  async setup(apiId: number, apiHash: string): Promise<void> {
+    this.apiId = apiId;
+    this.apiHash = apiHash;
+    this.initialized = true;
+
+    // Reset client so it's re-created with new credentials
+    if (this.client) {
+      try { await this.client.disconnect(); } catch { /* ignore */ }
+      this.client = null;
+    }
+    this.session = new StringSession('');
+
+    // Persist credentials immediately (without session string yet)
+    this.saveSessionData({ apiId, apiHash, session: '' });
+  }
+
+  isInitialized(): boolean {
+    return this.initialized && !!this.apiId && !!this.apiHash;
+  }
+
+  private loadSessionData(): SessionData {
     try {
       if (fs.existsSync(SESSION_FILE)) {
-        const data = JSON.parse(fs.readFileSync(SESSION_FILE, 'utf-8'));
-        return data.session || '';
+        return JSON.parse(fs.readFileSync(SESSION_FILE, 'utf-8')) as SessionData;
       }
     } catch (e) {
       console.error('Failed to load session:', e);
     }
-    return '';
+    return {};
   }
 
-  private saveSessionToFile(sessionString: string): void {
+  private saveSessionData(data: SessionData): void {
     try {
-      fs.writeFileSync(SESSION_FILE, JSON.stringify({ session: sessionString }, null, 2));
+      const existing = this.loadSessionData();
+      const merged: SessionData = { ...existing, ...data };
+      fs.writeFileSync(SESSION_FILE, JSON.stringify(merged, null, 2));
     } catch (e) {
       console.error('Failed to save session:', e);
     }
   }
 
   private async getClient(): Promise<TelegramClient> {
+    if (!this.isInitialized()) {
+      throw new Error('API credentials not configured. Please set up API ID and API Hash first.');
+    }
     if (!this.client) {
       this.client = new TelegramClient(this.session, this.apiId, this.apiHash, {
         connectionRetries: 5,
@@ -93,7 +127,7 @@ export class TelegramService {
 
       const user = (result as Api.auth.Authorization).user as Api.User;
       const sessionString = client.session.save() as unknown as string;
-      this.saveSessionToFile(sessionString);
+      this.saveSessionData({ session: sessionString, apiId: this.apiId, apiHash: this.apiHash });
 
       return {
         user: this.mapUser(user),
@@ -123,7 +157,7 @@ export class TelegramService {
 
     const user = (result as Api.auth.Authorization).user as Api.User;
     const sessionString = client.session.save() as unknown as string;
-    this.saveSessionToFile(sessionString);
+    this.saveSessionData({ session: sessionString, apiId: this.apiId, apiHash: this.apiHash });
 
     return {
       user: this.mapUser(user),
@@ -131,7 +165,10 @@ export class TelegramService {
     };
   }
 
-  async checkAuth(): Promise<{ authenticated: boolean; user?: TelegramUser }> {
+  async checkAuth(): Promise<{ authenticated: boolean; user?: TelegramUser; setupRequired?: boolean }> {
+    if (!this.isInitialized()) {
+      return { authenticated: false, setupRequired: true };
+    }
     try {
       const client = await this.getClient();
       const me = (await client.getMe()) as Api.User;
@@ -151,13 +188,17 @@ export class TelegramService {
     } catch (e) {
       // ignore
     }
+
+    // Preserve apiId and apiHash, only clear session
+    const data = this.loadSessionData();
     this.session = new StringSession('');
     this.client = null;
-    // Delete session file
+
     try {
-      if (fs.existsSync(SESSION_FILE)) {
-        fs.unlinkSync(SESSION_FILE);
-      }
+      fs.writeFileSync(
+        SESSION_FILE,
+        JSON.stringify({ apiId: data.apiId, apiHash: data.apiHash, session: '' }, null, 2),
+      );
     } catch (e) {
       // ignore
     }
