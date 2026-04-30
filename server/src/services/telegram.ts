@@ -3,6 +3,7 @@ import { StringSession } from 'telegram/sessions/index.js';
 import { CustomFile } from 'telegram/client/uploads.js';
 import type { TelegramUser, ChannelInfo, FileInfo } from '../types.js';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -240,26 +241,45 @@ export class TelegramService {
     const client = await this.getClient();
     const entity = await client.getEntity(channelId);
 
-    // Use GramJS's CustomFile to wrap the buffer for upload
-    const file = new CustomFile(fileName, buffer.length, '', buffer);
+    // Write buffer to a temp file so GramJS can read it via filePath.
+    // Passing large buffers (>20MB) directly to CustomFile is unreliable
+    // because GramJS internally requires either a valid filePath or a small buffer.
+    const tmpDir = os.tmpdir();
+    const tmpPath = path.join(tmpDir, `gramjs_upload_${Date.now()}_${fileName}`);
 
-    // sendFile is the high-level API that handles upload + send in one step
-    const result = await client.sendFile(entity, {
-      file,
-      forceDocument: true,
-      caption: `📁 ${fileName}`,
-    });
+    try {
+      fs.writeFileSync(tmpPath, buffer);
 
-    const msg = result as Api.Message;
+      // Use filePath instead of buffer to avoid the CustomFile buffer issue
+      const file = new CustomFile(fileName, buffer.length, tmpPath);
 
-    return {
-      messageId: msg.id,
-      fileName,
-      fileSize: buffer.length,
-      mimeType: mimeType || 'application/octet-stream',
-      date: msg.date || Math.floor(Date.now() / 1000),
-      caption: `📁 ${fileName}`,
-    };
+      // sendFile is the high-level API that handles upload + send in one step
+      const result = await client.sendFile(entity, {
+        file,
+        forceDocument: true,
+        caption: `📁 ${fileName}`,
+      });
+
+      const msg = result as Api.Message;
+
+      return {
+        messageId: msg.id,
+        fileName,
+        fileSize: buffer.length,
+        mimeType: mimeType || 'application/octet-stream',
+        date: msg.date || Math.floor(Date.now() / 1000),
+        caption: `📁 ${fileName}`,
+      };
+    } finally {
+      // Always clean up the temp file
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch (cleanupErr) {
+        console.warn('Failed to delete temp upload file:', cleanupErr);
+      }
+    }
   }
 
   async downloadFile(
